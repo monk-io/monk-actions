@@ -22,7 +22,7 @@ inputs:
     required: false
     default: ""
   cache:
-    description: "Keep a layer cache on the registry (<registry>/<image>-cache), so a later run, from any branch, reuses the layers whose inputs didn't change. A cache that can't be used (podman older than 4.2, registry-tls-verify false, a cache error) falls back to an ordinary build. Default true."
+    description: "Layer cache. true (default) or gha: on GitHub Actions, build with docker buildx and keep layers in the GitHub Actions cache (scope per image; 10 GB per repository, entries unused for 7 days are evicted), pushing to the registry as before. registry: podman keeps the cache on the registry itself (<registry>/<image>-cache), for runners without the GitHub cache. false: no cache. A cache that can't be used falls back to an ordinary podman build."
     required: false
     default: "true"
 runs:
@@ -35,6 +35,38 @@ runs:
           sudo apt-get update
           sudo apt-get install -y podman
         fi
+    # The GitHub cache needs the job's runtime token and cache URLs, which only JavaScript and
+    # Docker actions receive, not a composite's run steps. Hand them to the build step through a
+    # private file it reads and deletes, rather than $GITHUB_ENV, so the token doesn't reach the
+    # caller's later steps.
+    - name: Expose the GitHub Actions cache to the build
+      if: inputs.cache != 'false' && inputs.cache != 'registry'
+      continue-on-error: true
+      uses: actions/github-script@v7
+      env:
+        MONK_GHA_RUNTIME_FILE: ${{ runner.temp }}/monk-build-images-gha.env
+      with:
+        script: |
+          const fs = require('fs');
+          // the runtime token and every cache/results setting (not the OIDC token request ones)
+          const keys = Object.keys(process.env).filter(k => /^ACTIONS_(RUNTIME_TOKEN|RUNTIME_URL|CACHE_|RESULTS_)/.test(k));
+          const q = v => "'" + String(v).replace(/'/g, "'\\''") + "'";
+          const lines = keys.filter(k => process.env[k]).map(k => `export ${k}=${q(process.env[k])}`);
+          if (process.env.ACTIONS_RUNTIME_TOKEN) core.setSecret(process.env.ACTIONS_RUNTIME_TOKEN);
+          fs.writeFileSync(process.env.MONK_GHA_RUNTIME_FILE, lines.join('\n') + '\n', { mode: 0o600 });
+          core.info(`GitHub cache variables available: ${keys.filter(k => process.env[k]).join(', ') || 'none'}`);
+    - name: Set up buildx for the GitHub Actions cache
+      id: buildx
+      if: inputs.cache != 'false' && inputs.cache != 'registry'
+      continue-on-error: true
+      uses: docker/setup-buildx-action@v3
+      with:
+        # host networking, so the builder reaches a registry on the runner's own localhost too
+        driver-opts: network=host
+        # registry-tls-verify false: BuildKit skips TLS verification for this registry only
+        buildkitd-config-inline: |
+          ${{ inputs.registry-tls-verify == 'false' && format('[registry."{0}"]', inputs.registry-address) || '' }}
+          ${{ inputs.registry-tls-verify == 'false' && '  insecure = true' || '' }}
     - name: Build and push images
       shell: bash
       env:
@@ -45,6 +77,8 @@ runs:
         REGISTRY_TLS_VERIFY: ${{ inputs.registry-tls-verify }}
         IMAGE_SUFFIX: ${{ inputs.image-suffix }}
         CACHE: ${{ inputs.cache }}
+        MONK_BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+        GHA_RUNTIME_FILE: ${{ runner.temp }}/monk-build-images-gha.env
         PARSE_MANIFEST: ${{ github.action_path }}/../scripts/parse-manifest.sh
         BUILD_IMAGES_SCRIPT: ${{ github.action_path }}/../scripts/build-images.sh
       run: |
