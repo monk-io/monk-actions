@@ -61,7 +61,7 @@ inputs:
     required: false
 runs:
   using: docker
-  image: docker://images.monk.io/monk-actions:v1
+  image: docker://images.monk.io/monk-actions:binario-test
   entrypoint: /opt/monk-actions/entrypoints/provision.sh
   env:
     MONK_CAPSULE_TOKEN: ${{ inputs.monk-token }}

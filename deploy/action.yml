@@ -57,7 +57,7 @@ outputs:
     description: "Best-effort preview URL for the deployed workload. Empty if it could not be determined."
 runs:
   using: docker
-  image: docker://images.monk.io/monk-actions:v1
+  image: docker://images.monk.io/monk-actions:binario-test
   entrypoint: /opt/monk-actions/entrypoints/deploy.sh
   env:
     MONKCODE_B64: ${{ inputs.monkcode-b64 }}
