@@ -1,12 +1,15 @@
 name: "Monk Capsule — Deploy"
-description: "Deploy a workload to a Monk cluster. Capsule flows pass double-base64'd credentials from the fetch-metadata action; static CI/CD flows pass plain monkcode/service-token secrets."
+description: "Deploy a workload to a Monk cluster. Capsule flows pass the sealed credentials from the fetch-metadata action plus monk-token to open them; static CI/CD flows pass plain monkcode/service-token secrets."
 inputs:
   # ── Capsule flows (from fetch-metadata outputs) ─────────────────────────
   monkcode-b64:
-    description: "Cluster monkcode (double-base64'd; pass from fetch-metadata.outputs.monkcode)."
+    description: "Cluster monkcode, sealed (pass fetch-metadata.outputs.monkcode). Needs monk-token. (The name is historical: an older fetch-metadata emitted it double-base64'd, which is still accepted.)"
     required: false
   monk-jit-cli-token-b64:
-    description: "JIT CLI token (double-base64'd; pass from fetch-metadata.outputs.monk_jit_cli_token)."
+    description: "JIT CLI token, sealed (pass fetch-metadata.outputs.monk_jit_cli_token). Needs monk-token."
+    required: false
+  monk-token:
+    description: "The capsule token given to fetch-metadata (typically the MONK_CAPSULE_TOKEN secret). Opens the sealed *-b64 inputs; pass it as a secret, so GitHub masks it in the log."
     required: false
   # ── Static CI/CD flows (plain repo secrets) ─────────────────────────────
   monkcode:
@@ -62,6 +65,7 @@ runs:
   env:
     MONKCODE_B64: ${{ inputs.monkcode-b64 }}
     MONK_JIT_CLI_TOKEN_B64: ${{ inputs.monk-jit-cli-token-b64 }}
+    MONK_HANDOFF_KEY: ${{ inputs.monk-token }}
     MONKCODE: ${{ inputs.monkcode }}
     MONK_SERVICE_TOKEN: ${{ inputs.service-token }}
     MONK_WORKLOAD: ${{ inputs.workload }}

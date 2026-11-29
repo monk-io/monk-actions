@@ -1,14 +1,15 @@
 #!/bin/sh
 set -e
 . "$(dirname "$0")/monk-json.sh"
+. "$(dirname "$0")/handoff.sh"
 
 # Fetch capsule metadata (monkcode, JIT tokens, registry credentials) and
 # write each to $GITHUB_OUTPUT so downstream jobs/actions can consume them.
 #
-# Sensitive outputs are double-base64'd: GitHub masks secret values found in
-# logs, but masking a base64-of-masked-value preserves the secret across step
-# boundaries while still being safe in the GITHUB_OUTPUT file. Consumers
-# decode `echo "$VAR_B64" | base64 -di | base64 -di`.
+# Sensitive outputs (monkcode, both JIT tokens, the registry password) are
+# sealed with the capsule token (scripts/handoff.sh): a later job prints them in
+# its `with:`/`env:` block, where a plain or base64'd value would be readable.
+# Consumer actions open them with their monk-token input.
 #
 # Required env: ENVIRONMENT_NAME, MONK_CAPSULE_TOKEN, MONK_AUTH_SERVICE_URL,
 #               MONK_SUBSCRIPTION_API_BASE, MONK_API_PREFIX, MONK_PROJECT_SLUG
@@ -18,6 +19,14 @@ set -e
 export MONK_CLI_NO_FANCY=true
 export MONK_CLI_NO_COLOR=true
 export MONK_NO_INTERACTIVE=true
+
+# Fails the step rather than write an empty output.
+sealed() {
+    if ! handoff_seal "$1"; then
+        echo "::error::Couldn't seal $2 for the jobs after this one (openssl)" >&2
+        exit 1
+    fi
+}
 
 for var in ENVIRONMENT_NAME MONK_CAPSULE_TOKEN MONK_AUTH_SERVICE_URL MONK_SUBSCRIPTION_API_BASE MONK_API_PREFIX MONK_PROJECT_SLUG; do
     eval val=\$$var
@@ -46,7 +55,8 @@ if [ -z "$MONKCODE" ]; then
 fi
 echo "Monkcode retrieved successfully"
 echo "::add-mask::$MONKCODE"
-echo "monkcode=$(echo -n "$MONKCODE" | base64 -w0 | base64 -w0)" >> "$GITHUB_OUTPUT"
+SEALED=$(sealed "$MONKCODE" MONKCODE)
+echo "monkcode=$SEALED" >> "$GITHUB_OUTPUT"
 
 # Step 2: Obtain CLI token for registry retrieval.
 # Prefer service token (cluster-issued) over JIT-minted token.
@@ -70,7 +80,8 @@ else
     fi
 fi
 echo "::add-mask::$MONK_JIT_CLI_TOKEN"
-echo "monk_jit_cli_token=$(echo -n "$MONK_JIT_CLI_TOKEN" | base64 -w0 | base64 -w0)" >> "$GITHUB_OUTPUT"
+SEALED=$(sealed "$MONK_JIT_CLI_TOKEN" MONK_JIT_CLI_TOKEN)
+echo "monk_jit_cli_token=$SEALED" >> "$GITHUB_OUTPUT"
 
 # Step 2.1: Mint short-lived JIT token for capsule metadata PATCH calls
 echo "Minting metadata JIT token..."
@@ -87,7 +98,8 @@ if [ -z "$MONK_CAPSULE_METADATA_JIT_TOKEN" ]; then
     exit 1
 fi
 echo "::add-mask::$MONK_CAPSULE_METADATA_JIT_TOKEN"
-echo "capsule_metadata_jit_token=$(echo -n "$MONK_CAPSULE_METADATA_JIT_TOKEN" | base64 -w0 | base64 -w0)" >> "$GITHUB_OUTPUT"
+SEALED=$(sealed "$MONK_CAPSULE_METADATA_JIT_TOKEN" MONK_CAPSULE_METADATA_JIT_TOKEN)
+echo "capsule_metadata_jit_token=$SEALED" >> "$GITHUB_OUTPUT"
 
 # Step 3: Retrieve registry credentials from cluster secrets via monk CLI
 export MONK_SERVICE_TOKEN="$MONK_JIT_CLI_TOKEN"
@@ -114,7 +126,8 @@ echo "Registry credentials retrieved: $REGISTRY_ADDRESS"
 echo "::add-mask::$REGISTRY_PASSWORD"
 echo "registry_address=$REGISTRY_ADDRESS" >> "$GITHUB_OUTPUT"
 echo "registry_username=$REGISTRY_USERNAME" >> "$GITHUB_OUTPUT"
-echo "registry_password=$(echo -n "$REGISTRY_PASSWORD" | base64 -w0 | base64 -w0)" >> "$GITHUB_OUTPUT"
+SEALED=$(sealed "$REGISTRY_PASSWORD" REGISTRY_PASSWORD)
+echo "registry_password=$SEALED" >> "$GITHUB_OUTPUT"
 
 # Pass-through context for downstream jobs
 echo "subscription_api_base=$MONK_SUBSCRIPTION_API_BASE" >> "$GITHUB_OUTPUT"

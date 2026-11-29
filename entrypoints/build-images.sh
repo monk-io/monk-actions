@@ -1,10 +1,11 @@
 #!/bin/sh
 set -e
 
-# fetch-metadata emits the registry password double-base64'd. Decode and mask
-# before invoking the build script.
+# fetch-metadata hands over the registry password sealed (scripts/handoff.sh).
+# Open and mask it before invoking the build script.
+. /opt/monk-actions/scripts/handoff.sh
 if [ -n "$REGISTRY_PASSWORD_B64" ]; then
-    REGISTRY_PASSWORD=$(echo "$REGISTRY_PASSWORD_B64" | base64 -di | base64 -di)
+    REGISTRY_PASSWORD=$(handoff_open "$REGISTRY_PASSWORD_B64" MONK_HANDOFF_KEY registry-password-b64)
     echo "::add-mask::$REGISTRY_PASSWORD"
     export REGISTRY_PASSWORD
 fi
