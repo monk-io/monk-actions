@@ -138,10 +138,8 @@ sources did reuses the steps before its first changed input (base image setup, d
   `target` directory); see the repository's Actions > Caches page.
 - The action exposes the job's cache token to its own build step only (through a temporary file, not
   `$GITHUB_ENV`), so later steps of your job don't get it.
-- `cache: registry` keeps the cache on the registry instead (podman `--cache-from/--cache-to`
-  `<registry>/<image>-cache`), for runners without the GitHub cache. It's slow against a registry
-  far from the runner: every build step pushes or checks a cache entry there.
-- `cache: false` turns caching off.
+- `cache: false` turns caching off. Where buildx or the GitHub cache isn't available (another CI
+  system, a runner without docker), images are built as before, with podman and no cache.
 
 The cache never fails a build. No docker or buildx, no GitHub cache service, a cache read or write
 error, or a buildx build or push failure that isn't the Dockerfile's own each mean an ordinary podman

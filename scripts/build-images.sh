@@ -33,25 +33,20 @@ fi
 # ── Layer cache ──────────────────────────────────────────────────────────────────────────────
 # A GitHub runner starts with no images, so without a cache every run rebuilds every layer.
 #
-# CACHE=true (default) or gha: on GitHub Actions, build with docker buildx and keep the layers in
+# CACHE=true (default): on GitHub Actions, build with docker buildx and keep the layers in
 # the GitHub Actions cache (`type=gha`, one scope per image, mode=max so build stages are kept
 # too), pushing the image to the registry as before. The cache lives on GitHub's side, next to the
 # runner, so reading and writing it is fast, and it outlives the capsule. It needs the buildx
 # builder and the runtime cache variables the action's earlier steps set up (MONK_BUILDX_BUILDER,
-# GHA_RUNTIME_FILE); without them the build is an ordinary podman build.
-#
-# CACHE=registry: podman keeps the cache on the registry the images are pushed to
-# (<registry>/<name>-cache, --cache-from/--cache-to). For runners without the GitHub cache. Slower
-# than gha on a remote registry: buildah pushes a cache entry for every step it didn't pull.
+# GHA_RUNTIME_FILE); without them the build is an ordinary, uncached podman build.
 #
 # CACHE=false: no cache.
 #
 # The cache never fails a build. A cache that can't be set up means an ordinary build, with a line
 # saying why; a buildx build that fails on anything but the Dockerfile itself (the builder, the
-# cache, the push) is built and pushed again with podman.
+# cache, the push) is built and pushed again with podman, uncached.
 
 CACHE_MODE=off
-CACHE_LOGGED_IN=0
 CACHE_TMP=""
 
 is_false() {
@@ -90,61 +85,26 @@ gha_setup() {
     return 0
 }
 
-# Sets up the podman registry cache. Fails, with the reason on stdout, when it can't.
-registry_cache_setup() {
-    command -v podman >/dev/null 2>&1 || { echo "podman isn't installed"; return 1; }
-    if [ -z "$REGISTRY_ADDRESS" ] || [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_PASSWORD" ]; then
-        echo "no registry credentials"; return 1
-    fi
-    podman build --help 2>/dev/null | grep -q -- '--cache-to' ||
-        { echo "$(podman --version 2>/dev/null || echo podman) has no --cache-to; podman 4.2 or later has it"; return 1; }
-    # A cache push can't be told to skip TLS verification for one registry alone, and skipping it
-    # for the whole build would cover the base-image pulls too.
-    if is_false "${REGISTRY_TLS_VERIFY:-true}"; then echo "registry-tls-verify is false"; return 1; fi
-    # The build reads and writes the cache with the login's credentials, which (unlike --creds) go
-    # only to this registry, not to the registries base images come from.
-    if ! podman login --get-login "$REGISTRY_ADDRESS" >/dev/null 2>&1; then
-        printf '%s' "$REGISTRY_PASSWORD" | podman login -u "$REGISTRY_USERNAME" --password-stdin \
-            "$REGISTRY_ADDRESS" >/dev/null 2>&1 || { echo "couldn't log in to $REGISTRY_ADDRESS"; return 1; }
-        CACHE_LOGGED_IN=1
-    fi
-    CACHE_TMP=$(mktemp -d)
-    return 0
-}
-
 cache_setup() {
     local why
     if is_false "${CACHE:-true}"; then
         echo "Layer cache: off (cache: ${CACHE})"
         return 0
     fi
-    # The setup functions keep state (credentials, a temp dir, the runtime variables), so they run
-    # in this shell, not in $(...); the reason they give for not setting up goes through a file.
+    # gha_setup keeps state (the runtime variables, a temp dir), so it runs in this shell, not in
+    # $(...); the reason it gives for not setting up goes through a file.
     why="${TMPDIR:-/tmp}/monk-cache-why.$$"
-    case "${CACHE:-true}" in
-        registry)
-            if registry_cache_setup > "$why"; then
-                CACHE_MODE=registry
-                echo "Layer cache: on, podman, at $REGISTRY_ADDRESS/<image>-cache"
-            else
-                echo "Layer cache: off ($(cat "$why"))"
-            fi ;;
-        *)
-            if gha_setup > "$why"; then
-                CACHE_MODE=gha
-                echo "Layer cache: on, GitHub Actions cache (buildx, scope per image)"
-            else
-                echo "Layer cache: off ($(cat "$why"))"
-            fi ;;
-    esac
+    if gha_setup > "$why"; then
+        CACHE_MODE=gha
+        echo "Layer cache: on, GitHub Actions cache (buildx, scope per image)"
+    else
+        echo "Layer cache: off ($(cat "$why"))"
+    fi
     rm -f "$why"
 }
 
 cache_teardown() {
     [ -n "${GHA_RUNTIME_FILE:-}" ] && rm -f "$GHA_RUNTIME_FILE"
-    if [ "$CACHE_LOGGED_IN" = 1 ]; then
-        podman logout "$REGISTRY_ADDRESS" >/dev/null 2>&1 || true
-    fi
     if [ -n "$CACHE_TMP" ]; then
         rm -rf "$CACHE_TMP"
     fi
@@ -185,35 +145,6 @@ gha_build() {
     echo "::warning::buildx couldn't build or push $2 (not a Dockerfile error); building it with podman instead, and the GitHub cache stays off for the rest of this run"
     CACHE_MODE=off
     return 2
-}
-
-# podman build, with the registry cache when it's on. $1 the MANIFEST image as written, $2 the tag
-# to build, $3 the Dockerfile, $4 the context. A build that fails on a cache error (a pull or push
-# of a cache layer) is run again without the cache, and the cache stays off for the rest of the
-# run; any other failure is the build's own and fails it.
-podman_build() {
-    local ref log rc reused
-    if [ "$CACHE_MODE" != registry ]; then
-        podman build -t "$2" -f "$3" "$4"
-        return $?
-    fi
-    ref="$REGISTRY_ADDRESS/$(cache_name "$1")-cache"
-    log="$CACHE_TMP/build.log"
-    rc="$CACHE_TMP/build.rc"
-    echo "Layer cache: $ref"
-    { podman build --layers --cache-from "$ref" --cache-to "$ref" -t "$2" -f "$3" "$4"; echo $? > "$rc"; } 2>&1 | tee "$log"
-    if [ "$(cat "$rc")" = 0 ]; then
-        reused=$(grep -c '^--> Using cache' "$log" || true)
-        echo "Layer cache: reused $reused layer(s) for $2"
-        return 0
-    fi
-    if grep -qE 'failed (pushing|pulling) cache' "$log"; then
-        echo "::warning::Layer cache error for $2; building it again without the cache, which stays off for the rest of this run"
-        CACHE_MODE=off
-        podman build -t "$2" -f "$3" "$4"
-        return $?
-    fi
-    return 1
 }
 
 # Function to build a single image
@@ -282,7 +213,7 @@ build_image() {
     # Build using podman first (better insecure registry support), fallback to docker
     if command -v podman >/dev/null 2>&1; then
         echo "Using podman for build..."
-        podman_build "$IMAGE_TAG" "$tag" "$DOCKERFILE_PATH" "$BUILD_CONTEXT" || return 1
+        podman build -t "$tag" -f "$DOCKERFILE_PATH" "$BUILD_CONTEXT"
 
         # Push to registry if credentials are provided
         if [ -n "$REGISTRY_ADDRESS" ] && [ -n "$REGISTRY_USERNAME" ] && [ -n "$REGISTRY_PASSWORD" ]; then
