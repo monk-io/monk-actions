@@ -8,6 +8,7 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 . "$(dirname "$0")/workload-secrets.sh"
+. "$(dirname "$0")/extra-pools.sh"
 
 printf "${GREEN}Monk Capsules - Provision on Existing Cluster${NC}\n"
 
@@ -103,6 +104,25 @@ if [ "$POOL_COUNT" -eq 0 ]; then
     exit 1
 fi
 printf "${GREEN}Found $POOL_COUNT peer(s) in pool — deploying across all.${NC}\n"
+
+# Extra pools (input extra-pools) aren't grown in cluster mode: the cluster is shared and its
+# machines are its owner's. A runnable with `affinity: tag: <tag>` still runs on peers of that
+# cluster that carry the tag, so each pool is checked for peers and a missing one is reported.
+if [ -n "$(printf '%s' "${EXTRA_POOLS:-}" | tr -d ' \t\r\n')" ]; then
+    EXTRA_POOLS_PLAN=$(printf '%s\n' "$EXTRA_POOLS" | extra_pools_parse "$PEER_POOL_TAG") || {
+        printf "${RED}Error: invalid extra-pools input${NC}\n"
+        exit 1
+    }
+    printf '%s\n' "$EXTRA_POOLS_PLAN" | while read -r tag itype count disk; do
+        [ -n "$tag" ] || continue
+        have=$(extra_pools_count "$PEERS_JSON" "$tag")
+        if [ "$have" -eq 0 ]; then
+            echo "::warning title=extra-pools not grown in cluster mode::The shared cluster has no peer tagged '$tag', so runnables with affinity tag '$tag' won't be placed. Cluster mode doesn't add machines to a shared cluster; tag existing peers '$tag' (monk cluster peer-tags) or grow the cluster with that tag."
+        else
+            printf "${GREEN}Extra pool '$tag': the shared cluster has $have peer(s) with that tag (cluster mode uses them as they are; instance-type and count apply in cloud mode only).${NC}\n"
+        fi
+    done
+fi
 
 # ============================================================================
 # Step 3: Seed scoped secrets for this environment

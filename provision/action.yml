@@ -41,6 +41,9 @@ inputs:
   cloud-credentials:
     description: "Multiline KEY=value pairs of provider credentials (e.g. DO_API_TOKEN, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)."
     required: false
+  extra-pools:
+    description: "Extra node pools for side workloads (cloud mode), one per line: 'tag=<tag> instance-type=<type> count=<n> [disk-size=<gb>]'. Each pool's peers carry its tag only, never the branch tag, so the app isn't placed there; a runnable reaches a pool with 'affinity: tag: <tag>'. Re-provisioning grows only what's missing. In cluster mode nothing is grown; peers of the shared cluster that already carry the tag are used."
+    required: false
   # ── Cluster-mode inputs ─────────────────────────────────────────────────
   target-cluster-id:
     description: "ID of the shared cluster (cluster mode)."
@@ -77,6 +80,7 @@ runs:
     TARGET_CLUSTER_ID: ${{ inputs.target-cluster-id }}
     TARGET_CLUSTER_TOKEN: ${{ inputs.target-cluster-token }}
     PEER_POOL_TAG: ${{ inputs.peer-pool-tag }}
+    EXTRA_POOLS: ${{ inputs.extra-pools }}
     WORKLOAD_SECRETS: ${{ inputs.workload-secrets }}
 branding:
   icon: box
