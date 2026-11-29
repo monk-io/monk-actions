@@ -124,15 +124,29 @@ branch one. `deploy` never removes a value by itself, so a secret with no shared
 branch's last value on the cluster until it is provisioned again.
 
 Layer cache. A GitHub runner starts with no images, so without a cache every run rebuilds every
-image from scratch. `build-images` keeps a layer cache on the registry it pushes to: each image's
-build reads and writes `<registry>/<image>-cache` (podman `--cache-from`/`--cache-to`), keyed by the
-Dockerfile step and its inputs. A later run, from any branch, reuses every layer whose inputs didn't
-change, so an image whose sources didn't change rebuilds in seconds, and one whose sources did
-reuses the steps before its first changed input (base image setup, dependency installs). A capsule's
-cache lives as long as its cluster registry. Set `cache: false` to turn it off; the cache repositories
-are ordinary images on the registry and can be deleted like any other. The cache never fails a build:
-a podman older than 4.2 (no `--cache-to`), `registry-tls-verify: false`, a failed registry login or a
-cache error during a build each fall back to an ordinary build, with a line in the log saying why.
+image from scratch. By default (`cache: true`) `build-images` builds with docker buildx and keeps
+the layers in the GitHub Actions cache (`type=gha`, one scope per image, `mode=max` so build stages
+are kept too), and pushes each image to the registry as before. A later run reuses every step whose
+inputs didn't change: an image whose sources didn't change rebuilds in seconds, and one whose
+sources did reuses the steps before its first changed input (base image setup, dependency builds).
+
+- The cache belongs to the repository, not the capsule, so it survives a capsule's deletion. A run
+  reads caches from its own branch and the default branch, so a new branch starts from what the
+  default branch built.
+- GitHub keeps up to 10 GB of cache per repository and evicts entries not used for 7 days (oldest
+  first once over the limit). `mode=max` stores intermediate stages, which can be large (a Rust
+  `target` directory); see the repository's Actions > Caches page.
+- The action exposes the job's cache token to its own build step only (through a temporary file, not
+  `$GITHUB_ENV`), so later steps of your job don't get it.
+- `cache: registry` keeps the cache on the registry instead (podman `--cache-from/--cache-to`
+  `<registry>/<image>-cache`), for runners without the GitHub cache. It's slow against a registry
+  far from the runner: every build step pushes or checks a cache entry there.
+- `cache: false` turns caching off.
+
+The cache never fails a build. No docker or buildx, no GitHub cache service, a cache read or write
+error, or a buildx build or push failure that isn't the Dockerfile's own each mean an ordinary podman
+build for that image (with a line in the log saying why); a failing Dockerfile step fails once, as
+before.
 
 Static CI/CD deploy (no capsule environments):
 
