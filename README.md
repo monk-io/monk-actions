@@ -123,6 +123,17 @@ with `provision`: that run re-seeds the shared value first, and `deploy` then sk
 branch one. `deploy` never removes a value by itself, so a secret with no shared value keeps the
 branch's last value on the cluster until it is provisioned again.
 
+Layer cache. A GitHub runner starts with no images, so without a cache every run rebuilds every
+image from scratch. `build-images` keeps a layer cache on the registry it pushes to: each image's
+build reads and writes `<registry>/<image>-cache` (podman `--cache-from`/`--cache-to`), keyed by the
+Dockerfile step and its inputs. A later run, from any branch, reuses every layer whose inputs didn't
+change, so an image whose sources didn't change rebuilds in seconds, and one whose sources did
+reuses the steps before its first changed input (base image setup, dependency installs). A capsule's
+cache lives as long as its cluster registry. Set `cache: false` to turn it off; the cache repositories
+are ordinary images on the registry and can be deleted like any other. The cache never fails a build:
+a podman older than 4.2 (no `--cache-to`), `registry-tls-verify: false`, a failed registry login or a
+cache error during a build each fall back to an ordinary build, with a line in the log saying why.
+
 Static CI/CD deploy (no capsule environments):
 
 ```yaml

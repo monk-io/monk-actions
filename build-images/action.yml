@@ -21,6 +21,10 @@ inputs:
     description: "Cluster capsules, which share one registry: push each image as <tag>-<image-suffix> (the capsule environment), so branches don't overwrite each other. Pass the same value to deploy. Empty: push the tag as written."
     required: false
     default: ""
+  cache:
+    description: "Keep a layer cache on the registry (<registry>/<image>-cache), so a later run, from any branch, reuses the layers whose inputs didn't change. A cache that can't be used (podman older than 4.2, registry-tls-verify false, a cache error) falls back to an ordinary build. Default true."
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -40,6 +44,7 @@ runs:
         REGISTRY_PASSWORD_PLAIN: ${{ inputs.registry-password }}
         REGISTRY_TLS_VERIFY: ${{ inputs.registry-tls-verify }}
         IMAGE_SUFFIX: ${{ inputs.image-suffix }}
+        CACHE: ${{ inputs.cache }}
         PARSE_MANIFEST: ${{ github.action_path }}/../scripts/parse-manifest.sh
         BUILD_IMAGES_SCRIPT: ${{ github.action_path }}/../scripts/build-images.sh
       run: |
