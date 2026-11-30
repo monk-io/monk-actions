@@ -121,12 +121,9 @@ set_capsule_status() {
         -H "Content-Type: application/json" \
         -d "$PAYLOAD" > /dev/null 2>&1 || true
 }
-# Set once the run has written its own failed status, so the exit trap doesn't replace it with the
-# generic one.
-STATUS_WRITTEN=false
 on_exit() {
     rc=$?
-    if [ "$rc" -ne 0 ] && [ "$STATUS_WRITTEN" != "true" ]; then
+    if [ "$rc" -ne 0 ]; then
         set_capsule_status failed "Destroy failed: the cluster may still be running. Re-run destroy or delete it from Monk."
     fi
 }
@@ -271,15 +268,15 @@ else
     printf "  Keeping environment record for future reprovision.\n"
 fi
 
-# A failure above leaves records that point at a cluster that is gone (or never was the capsule's). Mark the
-# capsule failed with what is left, and fail the run: the next destroy (the hourly sweep retries one)
-# finds the environment still there and removes what remains.
+# The cluster is gone by here (or was never the capsule's), so a refused record delete doesn't fail the
+# run: it says what is left, marks the capsule failed, and the next destroy removes the rest. That
+# destroy is safe to repeat (an environment already gone is "cleaned up") and the hourly sweep starts
+# one for a capsule whose environment is still linked or not "destroyed".
 if [ -n "$RECORD_FAILURES" ]; then
-    printf "${RED}Error: these records were not removed: $RECORD_FAILURES${NC}\n"
-    printf '::error title=Capsule records not removed::The platform did not remove %s for capsule %s. Run destroy again, or delete the environment in Monk.\n' "$RECORD_FAILURES" "$ENVIRONMENT_NAME"
-    STATUS_WRITTEN=true
-    set_capsule_status failed "Destroy incomplete: these records were not removed: $RECORD_FAILURES. Run destroy again."
-    exit 1
+    printf "${YELLOW}Cleanup finished with errors: these records were not removed: $RECORD_FAILURES${NC}\n"
+    printf '::error title=Capsule records not removed::The platform did not remove %s for capsule %s. The cluster is gone; the next destroy (the hourly check starts one) removes what is left, or delete the environment in Monk.\n' "$RECORD_FAILURES" "$ENVIRONMENT_NAME"
+    set_capsule_status failed "Destroy incomplete: these records were not removed: $RECORD_FAILURES. The next destroy removes them."
+    exit 0
 fi
 
 printf "${GREEN}Cleanup completed successfully.${NC}\n"
