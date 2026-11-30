@@ -8,6 +8,7 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 . "$(dirname "$0")/workload-secrets.sh"
+. "$(dirname "$0")/extra-pools.sh"
 
 printf "${GREEN}Monk Capsules - Provision${NC}\n"
 printf "${GREEN}Creating cluster: $CLUSTER_NAME${NC}\n"
@@ -20,6 +21,15 @@ for var in CLUSTER_NAME ENVIRONMENT_NAME MONK_CAPSULE_TOKEN MONK_SUBSCRIPTION_AP
         exit 1
     fi
 done
+
+# Extra node pools (input extra-pools): checked before anything is created, so a typo fails fast.
+EXTRA_POOLS_PLAN=""
+if [ -n "$(printf '%s' "${EXTRA_POOLS:-}" | tr -d ' \t\r\n')" ]; then
+    EXTRA_POOLS_PLAN=$(printf '%s\n' "$EXTRA_POOLS" | extra_pools_parse "${BRANCH_TAG:-}") || {
+        printf "${RED}Error: invalid extra-pools input${NC}\n"
+        exit 1
+    }
+fi
 
 AUTH_HEADER="Authorization: Bearer $MONK_CAPSULE_TOKEN"
 
@@ -231,6 +241,62 @@ ensure_ingress() {
     return 1
 }
 
+# Grows each extra pool (input extra-pools) up to its count, in the capsule's provider and region,
+# with the pool's tag only: never the branch tag, so `monk update -t <branch-tag>` keeps the app off
+# it, and runnables reach it through `affinity: tag: <tag>`. Idempotent: peers that already carry
+# a pool's tag count toward it, so a re-provision grows only what's missing. Works on a new cluster
+# (local daemon joined) and on an existing one (MONK_SOCKET); an existing cluster grows with the
+# provider credentials it was created with.
+ensure_extra_pools() {
+    [ -n "$EXTRA_POOLS_PLAN" ] || return 0
+    local peers todo tag itype missing disk region zone disk_flags name
+    peers=$(monk_peers_json) || { printf "${RED}Error: could not read the cluster's peers for extra-pools${NC}\n"; return 1; }
+    todo=$(printf '%s\n' "$EXTRA_POOLS_PLAN" | extra_pools_plan "$peers") || return 1
+    if [ -z "$todo" ]; then
+        printf "${GREEN}Extra pools already in place: $(printf '%s\n' "$EXTRA_POOLS_PLAN" | awk '{printf "%s%s=%s", (NR > 1 ? ", " : ""), $1, $3}').${NC}\n"
+        return 0
+    fi
+    region="$CLOUD_REGION"
+    zone=""
+    if [ -n "$CLOUD_ZONE" ] && { [ "$CLOUD_PROVIDER" = "gcp" ] || [ "$CLOUD_PROVIDER" = "aws" ]; }; then
+        zone="--zone $CLOUD_ZONE"
+    fi
+    printf '%s\n' "$todo" | while read -r tag itype missing disk; do
+        [ -n "$tag" ] || continue
+        disk_flags=""
+        if [ "$disk" != "-" ] && [ "$CLOUD_PROVIDER" != "digitalocean" ] && [ "$CLOUD_PROVIDER" != "hetzner" ]; then
+            disk_flags="--disk-size $disk"
+        elif [ "$disk" != "-" ]; then
+            printf "${YELLOW}extra-pools: disk-size is ignored on $CLOUD_PROVIDER (the instance type sets it).${NC}\n"
+        fi
+        case "$CLOUD_PROVIDER" in
+            gcp)   disk_flags="$disk_flags --disk-type pd-standard" ;;
+            aws)   disk_flags="$disk_flags --disk-type gp2" ;;
+            azure) disk_flags="$disk_flags --disk-type Standard_LRS" ;;
+        esac
+        # Instance names: the cluster's, then the pool's tag. 63 is the shortest provider limit (GCP).
+        name=$(printf '%s-%s' "$CLUSTER_NAME" "$tag" | tr 'A-Z_.' 'a-z--' | cut -c1-63 | sed 's/-*$//')
+        printf "${GREEN}Growing extra pool '$tag' ($missing x $itype in $region, tag $tag only)...${NC}\n"
+        # shellcheck disable=SC2086
+        monk cluster grow \
+            --name "$name" \
+            --tag "$tag" \
+            --provider "$CLOUD_PROVIDER" \
+            --region "$region" \
+            --instance-type "$itype" \
+            --num-instances "$missing" \
+            $disk_flags $zone || { printf "${RED}Error: growing extra pool '$tag' failed${NC}\n"; exit 1; }
+    done || return 1
+    # Confirm, so a grow that exited 0 without adding peers doesn't pass for done.
+    peers=$(monk_peers_json) || return 1
+    todo=$(printf '%s\n' "$EXTRA_POOLS_PLAN" | extra_pools_plan "$peers") || return 1
+    if [ -n "$todo" ]; then
+        printf "${RED}Error: extra pools still short after growing: %s${NC}\n" "$(printf '%s' "$todo" | awk '{printf "%s%s missing %s", (NR > 1 ? ", " : ""), $1, $3}')"
+        return 1
+    fi
+    printf "${GREEN}Extra pools ready.${NC}\n"
+}
+
 # ============================================================================
 # I.A -- Reconcile environment and cluster (idempotent)
 # ============================================================================
@@ -285,6 +351,10 @@ if [ "$ENV_EXISTS" = "true" ] && [ "$USE_EXISTING_CLUSTER" = "true" ]; then
             -H "$AUTH_HEADER" \
             -H "Content-Type: application/json" \
             -d "{\"clusterId\":\"$CLUSTER_ID\",\"name\":\"$CLUSTER_NAME\",\"monkcode\":\"$MONKCODE\",\"projectSlug\":\"$MONK_PROJECT_SLUG\"}" || true
+        # Extra pools added since the capsule was created are grown here too.
+        if ! ensure_extra_pools; then
+            exit 1
+        fi
         sync_cluster_users "$CLUSTER_ID" "$MONKCODE"
         printf "${GREEN}Skipping provisioning step.${NC}\n"
         exit 0
@@ -463,7 +533,11 @@ if [ "$USE_EXISTING_CLUSTER" != "true" ] || [ "$REGISTRY_SETUP_REQUIRED" = "true
         }
         SYSTEM_PEER_ID=$(echo "$PEERS_JSON" | jq -r '[.[] | select(.tags != null and (.tags | contains(["system"])))][0].id // empty')
         if [ -z "$SYSTEM_PEER_ID" ]; then
-            SYSTEM_PEER_ID=$(echo "$PEERS_JSON" | jq -r '[.[] | select(.name != "local")][0].id // empty')
+            # A peer of the app (branch tag) first: an extra pool's peer has no domain.
+            SYSTEM_PEER_ID=$(echo "$PEERS_JSON" | jq -r --arg bt "${BRANCH_TAG:-}" '
+                ([.[] | select(.name != "local" and ((.tags // []) | index($bt)))][0].id)
+                // ([.[] | select(.name != "local" and (.domain // "") != "")][0].id)
+                // ([.[] | select(.name != "local")][0].id) // empty')
             if [ -z "$SYSTEM_PEER_ID" ]; then
                 printf "${RED}Error: No suitable peer found for system tag${NC}\n"
                 exit 1
@@ -679,6 +753,13 @@ fi
 if ! ensure_ingress; then
     printf "${RED}Error: The ingress plugin could not be enabled, so the preview would not be reachable.${NC}\n"
     printf "${RED}The cluster is kept. Re-run this workflow to retry.${NC}\n"
+    monk cluster exit --force || true
+    exit 1
+fi
+
+# B.4.1 Extra pools, after the cluster is registered: a failure keeps the cluster and a re-run grows
+# only what's missing.
+if ! ensure_extra_pools; then
     monk cluster exit --force || true
     exit 1
 fi

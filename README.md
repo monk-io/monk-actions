@@ -54,6 +54,42 @@ jobs:
           MONK_ORG_SLUG: ${{ vars.MONK_ORG_SLUG }}
 ```
 
+Extra node pools. A cloud capsule can have extra pools of differently sized machines for side
+workloads (security scanners, load generators), kept apart from the app. Pass `extra-pools` to
+`provision`, one pool per line:
+
+```yaml
+      - uses: monk-io/monk-actions/provision@v1
+        with:
+          # ...
+          cloud-instance-type: s-2vcpu-4gb
+          cloud-instance-count: 2
+          extra-pools: |
+            tag=binario-scanners instance-type=s-4vcpu-8gb count=1
+```
+
+Each line is `tag=<tag> instance-type=<type> count=<n> [disk-size=<gb>]` (`disk-size` applies on
+AWS, Azure and GCP; on DigitalOcean and Hetzner the instance type sets it). The pool's machines are
+grown in the capsule's provider and region with the pool's tag only, not the branch tag, so `deploy`
+never places the app there. A runnable goes to the pool through its tag:
+
+```yaml
+security-scanner:
+  defines: runnable
+  affinity:
+    tag: binario-scanners
+  containers:
+    zap:
+      image: zaproxy/zap-stable
+```
+
+Re-provisioning grows only what's missing: peers that already carry a pool's tag count toward its
+`count`, so a pool added to an existing capsule is grown on its next run, and a run that changes
+nothing grows nothing. A larger `count` grows the difference; a smaller one leaves the extra
+machines (remove them by hand). Destroying the capsule deletes the whole cluster, pools included.
+A pool's tag can't be the branch tag or `system`. In cluster mode (`capsule-mode: cluster`) nothing
+is grown, since the cluster is shared: peers of that cluster already tagged with the pool's tag are
+used, and a pool with none gets a warning.
 Secrets between jobs. `fetch-metadata` outputs the cluster monkcode, two short-lived tokens and the
 registry password for later jobs. GitHub prints every action input (`with:`) and step `env:` at the
 top of the step's log, so a value passed between jobs is readable there unless it's a GitHub
