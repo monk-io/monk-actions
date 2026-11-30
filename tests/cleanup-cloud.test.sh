@@ -33,12 +33,16 @@ code=200; body='{}'
 case "$method $url" in
     "POST "*/api-keys) body='{"jwt":"jit-token"}' ;;
     "GET "*/environments/*) body=$(cat "$ENV_JSON") ;;
-    "DELETE "*/clusters/*) code="${DELETE_CLUSTER_CODE:-204}"; body='' ;;
+    "DELETE "*/environments/*/cluster) code="${UNLINK_CODE:-204}"; body='{"error":"unlink refused"}' ;;
+    "DELETE "*/clusters/*) code="${DELETE_CLUSTER_CODE:-204}"; body='{"error":"cluster refused"}' ;;
+    "DELETE "*/environments/*) code="${DELETE_ENV_CODE:-204}"; body='{"error":"environment refused"}' ;;
     "DELETE "*) code=204; body='' ;;
 esac
 [ -z "$out" ] || printf '%s' "$body" > "$out"
 [ -n "$out" ] || printf '%s' "$body"
 case "$fmt" in *http_code*) printf '%s' "$code" ;; esac
+# Like curl without -f: a response with a status is exit 0 whatever the status; only -f (and no -w) fails on it.
+[ -n "$fmt" ] && exit 0
 case "$code" in 2??) exit 0 ;; *) exit 22 ;; esac
 S
 
@@ -149,6 +153,27 @@ rc=$(run other-cluster access cloud)
 check "recorded cloud, another cluster: cleanup finishes" 0 "$rc"
 check "recorded cloud, another cluster: not nuked" 0 "$(called 'cluster nuke')"
 check "recorded cloud, another cluster: record kept" 0 "$(called 'DELETE https://api/orgs/o/clusters/')"
+
+# A backend delete the platform refuses must fail the run and say what is left, not report success.
+printf '{"cluster":{"name":"proj-feat","clusterId":"cid","monkcode":"mc"},"settings":{"capsule":{"mode":"cloud","ownClusterId":"cid"}}}' > "$ENV_JSON"
+runfail() { # extra env as VAR=code
+    : > "$STUB_LOG"; env "$@" MONK_FAILURE=refused sh "$SCRIPT" > "$T/out" 2>&1; echo $?
+}
+check "all deletes succeed: ok" 0 "$(runfail UNLINK_CODE=204)"
+check "all deletes succeed: no error line" 0 "$(grep -c 'records not removed' "$T/out")"
+check "environment delete refused: run fails" 1 "$(runfail DELETE_ENV_CODE=409)"
+check "environment delete refused: not reported as success" 0 "$(grep -c 'Cleanup completed successfully' "$T/out")"
+check "environment delete refused: names it with the status" 1 "$(grep -q 'delete environment (HTTP 409)' "$T/out" && echo 1 || echo 0)"
+check "environment delete refused: annotated on the run" 1 "$(grep -c '^::error title=Capsule records not removed::' "$T/out")"
+check "environment delete refused: capsule marked failed, not destroyed" 1 "$(grep -c 'PATCH .*environments/feat$' "$STUB_LOG" | awk '{print ($1>=2)?1:0}')"
+check "unlink refused: run fails" 1 "$(runfail UNLINK_CODE=403 DELETE_CLUSTER_CODE=400 DELETE_ENV_CODE=400)"
+check "unlink refused: every refusal is listed" 1 "$(grep -q 'unlink cluster from environment (HTTP 403), delete cluster record (HTTP 400), delete environment (HTTP 400)' "$T/out" && echo 1 || echo 0)"
+check "already gone (404) is not a failure" 0 "$(runfail UNLINK_CODE=404 DELETE_CLUSTER_CODE=404 DELETE_ENV_CODE=404)"
+check "server error on cluster record: run fails" 1 "$(runfail DELETE_CLUSTER_CODE=500)"
+
+# A deprovision keeps the environment, but its unlink still has to work.
+check "deprovision, unlink refused: run fails" 1 "$(runfail CAPSULE_DELETE_RECORDS=false UNLINK_CODE=403)"
+check "deprovision, all fine: ok" 0 "$(runfail CAPSULE_DELETE_RECORDS=false)"
 
 rm -rf "$T"
 [ "$FAILS" -eq 0 ] && echo "all passed" || { echo "$FAILS failed"; exit 1; }
