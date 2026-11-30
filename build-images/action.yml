@@ -1,5 +1,5 @@
 name: "Monk Capsule — Build Images"
-description: "Build and push all images declared in MANIFEST to a Monk registry. Runs as a composite action on the host runner (not in a container) so podman/docker can layer-build natively. Capsule flows pass the double-base64'd password from fetch-metadata; static CI/CD flows pass a plain repo secret."
+description: "Build and push all images declared in MANIFEST to a Monk registry. Runs as a composite action on the host runner (not in a container) so podman/docker can layer-build natively. Capsule flows pass the sealed password from fetch-metadata plus monk-token to open it; static CI/CD flows pass a plain repo secret."
 inputs:
   registry-address:
     description: "Registry hostname:port."
@@ -8,7 +8,10 @@ inputs:
     description: "Registry username."
     required: true
   registry-password-b64:
-    description: "Registry password, double-base64'd (from fetch-metadata). Takes precedence over registry-password."
+    description: "Registry password, sealed (pass fetch-metadata.outputs.registry_password). Needs monk-token. Takes precedence over registry-password. (The name is historical: an older fetch-metadata emitted it double-base64'd, which is still accepted.)"
+    required: false
+  monk-token:
+    description: "The capsule token given to fetch-metadata (typically the MONK_CAPSULE_TOKEN secret). Opens registry-password-b64; pass it as a secret, so GitHub masks it in the log."
     required: false
   registry-password:
     description: "Registry password, plain (typically the REGISTRY_PASSWORD repo secret). Ignored when registry-password-b64 is set."
@@ -21,6 +24,10 @@ inputs:
     description: "Cluster capsules, which share one registry: push each image as <tag>-<image-suffix> (the capsule environment), so branches don't overwrite each other. Pass the same value to deploy. Empty: push the tag as written."
     required: false
     default: ""
+  cache:
+    description: "Layer cache. true (default): on GitHub Actions, build with docker buildx and keep layers in the GitHub Actions cache (scope per image; GitHub keeps 10 GB per repository and evicts entries unused for 7 days), pushing to the registry as before. Where buildx or the GitHub cache isn't available, an ordinary uncached podman build. false: no cache."
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -31,25 +38,64 @@ runs:
           sudo apt-get update
           sudo apt-get install -y podman
         fi
+    # The GitHub cache needs the job's runtime token and cache URLs, which only JavaScript and
+    # Docker actions receive, not a composite's run steps. Hand them to the build step through a
+    # private file it reads and deletes, rather than $GITHUB_ENV, so the token doesn't reach the
+    # caller's later steps.
+    - name: Expose the GitHub Actions cache to the build
+      if: inputs.cache != 'false'
+      continue-on-error: true
+      uses: actions/github-script@v7
+      env:
+        MONK_GHA_RUNTIME_FILE: ${{ runner.temp }}/monk-build-images-gha.env
+      with:
+        script: |
+          const fs = require('fs');
+          // the runtime token and every cache/results setting (not the OIDC token request ones)
+          const keys = Object.keys(process.env).filter(k => /^ACTIONS_(RUNTIME_TOKEN|RUNTIME_URL|CACHE_|RESULTS_)/.test(k));
+          const q = v => "'" + String(v).replace(/'/g, "'\\''") + "'";
+          const lines = keys.filter(k => process.env[k]).map(k => `export ${k}=${q(process.env[k])}`);
+          if (process.env.ACTIONS_RUNTIME_TOKEN) core.setSecret(process.env.ACTIONS_RUNTIME_TOKEN);
+          fs.writeFileSync(process.env.MONK_GHA_RUNTIME_FILE, lines.join('\n') + '\n', { mode: 0o600 });
+          core.info(`GitHub cache variables available: ${keys.filter(k => process.env[k]).join(', ') || 'none'}`);
+    - name: Set up buildx for the GitHub Actions cache
+      id: buildx
+      if: inputs.cache != 'false'
+      continue-on-error: true
+      uses: docker/setup-buildx-action@v3
+      with:
+        # host networking, so the builder reaches a registry on the runner's own localhost too
+        driver-opts: network=host
+        # registry-tls-verify false: BuildKit skips TLS verification for this registry only
+        buildkitd-config-inline: |
+          ${{ inputs.registry-tls-verify == 'false' && format('[registry."{0}"]', inputs.registry-address) || '' }}
+          ${{ inputs.registry-tls-verify == 'false' && '  insecure = true' || '' }}
     - name: Build and push images
       shell: bash
       env:
         REGISTRY_ADDRESS: ${{ inputs.registry-address }}
         REGISTRY_USERNAME: ${{ inputs.registry-username }}
         REGISTRY_PASSWORD_B64: ${{ inputs.registry-password-b64 }}
+        MONK_HANDOFF_KEY: ${{ inputs.monk-token }}
+        HANDOFF_SCRIPT: ${{ github.action_path }}/../scripts/handoff.sh
         REGISTRY_PASSWORD_PLAIN: ${{ inputs.registry-password }}
         REGISTRY_TLS_VERIFY: ${{ inputs.registry-tls-verify }}
         IMAGE_SUFFIX: ${{ inputs.image-suffix }}
+        CACHE: ${{ inputs.cache }}
+        MONK_BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+        GHA_RUNTIME_FILE: ${{ runner.temp }}/monk-build-images-gha.env
         PARSE_MANIFEST: ${{ github.action_path }}/../scripts/parse-manifest.sh
         BUILD_IMAGES_SCRIPT: ${{ github.action_path }}/../scripts/build-images.sh
       run: |
         set -e
+        . "$HANDOFF_SCRIPT"
         if [ -n "$REGISTRY_PASSWORD_B64" ]; then
-          REGISTRY_PASSWORD=$(echo "$REGISTRY_PASSWORD_B64" | base64 -di | base64 -di)
+          REGISTRY_PASSWORD=$(handoff_open "$REGISTRY_PASSWORD_B64" MONK_HANDOFF_KEY registry-password-b64)
           echo "::add-mask::$REGISTRY_PASSWORD"
         else
           REGISTRY_PASSWORD="$REGISTRY_PASSWORD_PLAIN"
         fi
+        unset MONK_HANDOFF_KEY
         export REGISTRY_PASSWORD
         if [ -z "$REGISTRY_ADDRESS" ] || [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_PASSWORD" ]; then
           echo "::error::Registry credentials are required"

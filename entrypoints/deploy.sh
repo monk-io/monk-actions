@@ -1,22 +1,25 @@
 #!/bin/sh
 set -e
 
+. /opt/monk-actions/scripts/handoff.sh
+
 # Credentials arrive one of two ways:
-#  - Capsule flows: double-base64'd from fetch-metadata (survives GitHub's log
-#    masking across step boundaries) — decoded here.
+#  - Capsule flows: sealed by fetch-metadata (scripts/handoff.sh), opened here with
+#    the monk-token input (MONK_HANDOFF_KEY).
 #  - Static CI/CD flows: plain MONKCODE / MONK_SERVICE_TOKEN env vars mapped
 #    straight from repo secrets — used as-is.
-# B64 variants take precedence when both are set.
+# The handed-off variants take precedence when both are set.
 if [ -n "$MONKCODE_B64" ]; then
-    MONKCODE=$(echo "$MONKCODE_B64" | base64 -di | base64 -di)
+    MONKCODE=$(handoff_open "$MONKCODE_B64" MONK_HANDOFF_KEY monkcode-b64)
     echo "::add-mask::$MONKCODE"
     export MONKCODE
 fi
 if [ -n "$MONK_JIT_CLI_TOKEN_B64" ]; then
-    MONK_SERVICE_TOKEN=$(echo "$MONK_JIT_CLI_TOKEN_B64" | base64 -di | base64 -di)
+    MONK_SERVICE_TOKEN=$(handoff_open "$MONK_JIT_CLI_TOKEN_B64" MONK_HANDOFF_KEY monk-jit-cli-token-b64)
     echo "::add-mask::$MONK_SERVICE_TOKEN"
     export MONK_SERVICE_TOKEN
 fi
+unset MONK_HANDOFF_KEY
 
 /opt/monk-actions/scripts/dynenv-deploy.sh
 DEPLOY_RC=$?

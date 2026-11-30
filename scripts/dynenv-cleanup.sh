@@ -228,37 +228,55 @@ set_capsule_status destroyed
 # ============================================================================
 printf "${GREEN}Cleaning up backend records...${NC}\n"
 
-# Calls one backend DELETE and says what came back when it isn't 2xx, rather
-# than `curl -f` swallowing the reason.
+# Records a backend DELETE that didn't leave the record gone, so the run can fail with the list of
+# what is left. Nothing here may end in "|| true": a swallowed failure is how a destroy once
+# reported success with the environment still linked to its deleted cluster.
+RECORD_FAILURES=""
+
+# Calls one backend DELETE. 2xx means removed and 404 means it was already gone; anything else is
+# said (with what the platform answered, rather than `curl -f` swallowing the reason) and returned.
 backend_delete() {
     label="$1"; url="$2"
     code=$(curl -s -o /tmp/backend_delete.json -w "%{http_code}" -X DELETE "$url" -H "$AUTH_HEADER") || code=000
-    if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
-        printf "${YELLOW}  Warning: $label failed (HTTP $code): %s${NC}\n" "$(head -c 300 /tmp/backend_delete.json 2>/dev/null)"
-        return 1
-    fi
+    case "$code" in
+        2??|404) return 0 ;;
+    esac
+    printf "${YELLOW}  Warning: $label failed (HTTP $code): %s${NC}\n" "$(head -c 300 /tmp/backend_delete.json 2>/dev/null)"
+    RECORD_FAILURES="${RECORD_FAILURES:+$RECORD_FAILURES, }$label (HTTP $code)"
+    return 1
 }
 
 # 3a. Unlink cluster from environment. First, so the cluster record is no
 # longer referenced when it is deleted.
 printf "  Unlinking cluster from environment...\n"
-backend_delete "unlink (may already be unlinked)" \
+backend_delete "unlink cluster from environment" \
     "$MONK_SUBSCRIPTION_API_BASE/$MONK_API_PREFIX/projects/$MONK_PROJECT_SLUG/environments/$ENVIRONMENT_NAME/cluster" || true
 
 # 3b. Delete cluster record
 if [ -n "$CLUSTER_ID" ]; then
     printf "  Deleting cluster record...\n"
-    backend_delete "cluster record delete" \
+    backend_delete "delete cluster record" \
         "$MONK_SUBSCRIPTION_API_BASE/$MONK_API_PREFIX/clusters/$CLUSTER_ID" || true
 fi
 
 # 3c. Delete environment only for permanent cleanup
 if [ "$CAPSULE_DELETE_RECORDS" = "true" ]; then
     printf "  Deleting environment...\n"
-    backend_delete "environment delete" \
+    backend_delete "delete environment" \
         "$MONK_SUBSCRIPTION_API_BASE/$MONK_API_PREFIX/projects/$MONK_PROJECT_SLUG/environments/$ENVIRONMENT_NAME" || true
 else
     printf "  Keeping environment record for future reprovision.\n"
+fi
+
+# The cluster is gone by here (or was never the capsule's), so a refused record delete doesn't fail the
+# run: it says what is left, marks the capsule failed, and the next destroy removes the rest. That
+# destroy is safe to repeat (an environment already gone is "cleaned up") and the hourly sweep starts
+# one for a capsule whose environment is still linked or not "destroyed".
+if [ -n "$RECORD_FAILURES" ]; then
+    printf "${YELLOW}Cleanup finished with errors: these records were not removed: $RECORD_FAILURES${NC}\n"
+    printf '::error title=Capsule records not removed::The platform did not remove %s for capsule %s. The cluster is gone; the next destroy (the hourly check starts one) removes what is left, or delete the environment in Monk.\n' "$RECORD_FAILURES" "$ENVIRONMENT_NAME"
+    set_capsule_status failed "Destroy incomplete: these records were not removed: $RECORD_FAILURES. The next destroy removes them."
+    exit 0
 fi
 
 printf "${GREEN}Cleanup completed successfully.${NC}\n"

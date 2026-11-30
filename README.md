@@ -17,7 +17,7 @@ This repository publishes a suite of composable actions used by the [Monk VS Cod
 `provision`, `fetch-metadata`, `deploy`, and `cleanup` are Docker container actions bundling the [Monk CLI](https://docs.monk.io). `build-images` is a composite action that runs on the host runner so podman/docker can build natively.
 
 `build-images` and `deploy` serve two flows:
-- **Capsule flow** (per-branch preview environments): credentials come from `fetch-metadata` outputs (double-base64'd to survive masking across jobs).
+- **Capsule flow** (per-branch preview environments): credentials come from `fetch-metadata` outputs, sealed with the capsule token; pass the same token to `build-images` and `deploy` as `monk-token` so they can open them (see "Secrets between jobs" below).
 - **Static CI/CD flow** (plain deploy to a fixed cluster on push to main): credentials come straight from repo secrets via the plain `monkcode`/`service-token`/`registry-password` inputs, with `capsule-mode: static`.
 
 ## Quick start
@@ -90,6 +90,48 @@ machines (remove them by hand). Destroying the capsule deletes the whole cluster
 A pool's tag can't be the branch tag or `system`. In cluster mode (`capsule-mode: cluster`) nothing
 is grown, since the cluster is shared: peers of that cluster already tagged with the pool's tag are
 used, and a pool with none gets a warning.
+Secrets between jobs. `fetch-metadata` outputs the cluster monkcode, two short-lived tokens and the
+registry password for later jobs. GitHub prints every action input (`with:`) and step `env:` at the
+top of the step's log, so a value passed between jobs is readable there unless it's a GitHub
+secret. `fetch-metadata` therefore seals these four outputs (`sealed:v1:...`: AES-256 under a key
+derived from the capsule token), and `build-images` and `deploy` open them with a `monk-token`
+input, which you pass from the secret so GitHub masks it:
+
+```yaml
+  build-images:
+    needs: fetch-metadata
+    steps:
+      - uses: actions/checkout@v4
+      - uses: monk-io/monk-actions/build-images@v1
+        with:
+          registry-address: ${{ needs.fetch-metadata.outputs.registry_address }}
+          registry-username: ${{ needs.fetch-metadata.outputs.registry_username }}
+          registry-password-b64: ${{ needs.fetch-metadata.outputs.registry_password }}
+          monk-token: ${{ secrets.MONK_CAPSULE_TOKEN }}
+  deploy:
+    needs: [fetch-metadata, build-images]
+    steps:
+      - uses: monk-io/monk-actions/deploy@v1
+        with:
+          monkcode-b64: ${{ needs.fetch-metadata.outputs.monkcode }}
+          monk-jit-cli-token-b64: ${{ needs.fetch-metadata.outputs.monk_jit_cli_token }}
+          monk-token: ${{ secrets.MONK_CAPSULE_TOKEN }}
+          # ...
+```
+
+A step of your own that needs `capsule_metadata_jit_token` opens it with openssl (on
+`ubuntu-latest`), with the token in its `env:` from the secret:
+
+```sh
+TOKEN=$(printf '%s' "${SEALED#sealed:v1:}" |
+  openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -a -A -pass env:MONK_CAPSULE_TOKEN |
+  sed '1s/^monk-handoff://')
+echo "::add-mask::$TOKEN"
+```
+
+The `*-b64` input names are historical: an older `fetch-metadata` emitted these values
+double-base64'd, which anyone reading the log could decode. Those are still accepted, with a
+warning.
 
 Routing on a host. A template can take the host of its web service from an `ingress-host` variable,
 so the same template serves a real domain in production or dev and a generated one for each branch:
@@ -159,6 +201,29 @@ one stays. Deleting the environment secret returns the branch to the shared valu
 with `provision`: that run re-seeds the shared value first, and `deploy` then skips the now empty
 branch one. `deploy` never removes a value by itself, so a secret with no shared value keeps the
 branch's last value on the cluster until it is provisioned again.
+
+Layer cache. A GitHub runner starts with no images, so without a cache every run rebuilds every
+image from scratch. By default (`cache: true`) `build-images` builds with docker buildx and keeps
+the layers in the GitHub Actions cache (`type=gha`, one scope per image, `mode=max` so build stages
+are kept too), and pushes each image to the registry as before. A later run reuses every step whose
+inputs didn't change: an image whose sources didn't change rebuilds in seconds, and one whose
+sources did reuses the steps before its first changed input (base image setup, dependency builds).
+
+- The cache belongs to the repository, not the capsule, so it survives a capsule's deletion. A run
+  reads caches from its own branch and the default branch, so a new branch starts from what the
+  default branch built.
+- GitHub keeps up to 10 GB of cache per repository and evicts entries not used for 7 days (oldest
+  first once over the limit). `mode=max` stores intermediate stages, which can be large (a Rust
+  `target` directory); see the repository's Actions > Caches page.
+- The action exposes the job's cache token to its own build step only (through a temporary file, not
+  `$GITHUB_ENV`), so later steps of your job don't get it.
+- `cache: false` turns caching off. Where buildx or the GitHub cache isn't available (another CI
+  system, a runner without docker), images are built as before, with podman and no cache.
+
+The cache never fails a build. No docker or buildx, no GitHub cache service, a cache read or write
+error, or a buildx build or push failure that isn't the Dockerfile's own each mean an ordinary podman
+build for that image (with a line in the log saying why); a failing Dockerfile step fails once, as
+before.
 
 Static CI/CD deploy (no capsule environments):
 

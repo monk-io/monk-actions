@@ -30,6 +30,123 @@ if [ -z "$REGISTRY_ADDRESS" ] || [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_
     echo "Required: REGISTRY_ADDRESS, REGISTRY_USERNAME, REGISTRY_PASSWORD"
 fi
 
+# ── Layer cache ──────────────────────────────────────────────────────────────────────────────
+# A GitHub runner starts with no images, so without a cache every run rebuilds every layer.
+#
+# CACHE=true (default): on GitHub Actions, build with docker buildx and keep the layers in
+# the GitHub Actions cache (`type=gha`, one scope per image, mode=max so build stages are kept
+# too), pushing the image to the registry as before. The cache lives on GitHub's side, next to the
+# runner, so reading and writing it is fast, and it outlives the capsule. It needs the buildx
+# builder and the runtime cache variables the action's earlier steps set up (MONK_BUILDX_BUILDER,
+# GHA_RUNTIME_FILE); without them the build is an ordinary, uncached podman build.
+#
+# CACHE=false: no cache.
+#
+# The cache never fails a build. A cache that can't be set up means an ordinary build, with a line
+# saying why; a buildx build that fails on anything but the Dockerfile itself (the builder, the
+# cache, the push) is built and pushed again with podman, uncached.
+
+CACHE_MODE=off
+CACHE_TMP=""
+
+is_false() {
+    case "$1" in false|False|FALSE|0|no|off) return 0 ;; *) return 1 ;; esac
+}
+
+# Sets up the GitHub Actions cache through buildx. Fails, with the reason on stdout, when it can't.
+gha_setup() {
+    local docker_dir auth
+    command -v docker >/dev/null 2>&1 || { echo "docker isn't installed"; return 1; }
+    [ -n "${MONK_BUILDX_BUILDER:-}" ] || { echo "no buildx builder (setup-buildx didn't run or failed)"; return 1; }
+    docker buildx inspect "$MONK_BUILDX_BUILDER" >/dev/null 2>&1 || { echo "buildx builder $MONK_BUILDX_BUILDER isn't usable"; return 1; }
+    [ -n "${GHA_RUNTIME_FILE:-}" ] && [ -f "$GHA_RUNTIME_FILE" ] || { echo "not running on GitHub Actions (no runtime cache variables)"; return 1; }
+    # export lines for buildx, which reads them for type=gha
+    # shellcheck disable=SC1090
+    . "$GHA_RUNTIME_FILE"
+    rm -f "$GHA_RUNTIME_FILE"
+    [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && [ -n "${ACTIONS_CACHE_URL:-}${ACTIONS_RESULTS_URL:-}" ] ||
+        { echo "the GitHub cache service isn't available to this job"; return 1; }
+    if [ -z "$REGISTRY_ADDRESS" ] || [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_PASSWORD" ]; then
+        echo "no registry credentials to push with"; return 1
+    fi
+    command -v jq >/dev/null 2>&1 || { echo "jq isn't installed"; return 1; }
+    # buildx pushes with the docker client's credentials. They go in a config of this run's own
+    # (no `docker login`, so nothing is left behind on the runner, and no daemon TLS setting is
+    # needed), next to the runner's existing logins and buildx builders.
+    docker_dir="${DOCKER_CONFIG:-$HOME/.docker}"
+    CACHE_TMP=$(mktemp -d)
+    mkdir -p "$CACHE_TMP/docker"
+    [ -d "$docker_dir/buildx" ] && ln -s "$docker_dir/buildx" "$CACHE_TMP/docker/buildx"
+    auth=$(printf '%s:%s' "$REGISTRY_USERNAME" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')
+    { cat "$docker_dir/config.json" 2>/dev/null || echo '{}'; } |
+        jq --arg r "$REGISTRY_ADDRESS" --arg a "$auth" '.auths[$r] = {auth: $a}' > "$CACHE_TMP/docker/config.json" ||
+        { echo "couldn't write the docker credentials"; return 1; }
+    chmod 600 "$CACHE_TMP/docker/config.json"
+    return 0
+}
+
+cache_setup() {
+    local why
+    if is_false "${CACHE:-true}"; then
+        echo "Layer cache: off (cache: ${CACHE})"
+        return 0
+    fi
+    # gha_setup keeps state (the runtime variables, a temp dir), so it runs in this shell, not in
+    # $(...); the reason it gives for not setting up goes through a file.
+    why="${TMPDIR:-/tmp}/monk-cache-why.$$"
+    if gha_setup > "$why"; then
+        CACHE_MODE=gha
+        echo "Layer cache: on, GitHub Actions cache (buildx, scope per image)"
+    else
+        echo "Layer cache: off ($(cat "$why"))"
+    fi
+    rm -f "$why"
+}
+
+cache_teardown() {
+    [ -n "${GHA_RUNTIME_FILE:-}" ] && rm -f "$GHA_RUNTIME_FILE"
+    if [ -n "$CACHE_TMP" ]; then
+        rm -rf "$CACHE_TMP"
+    fi
+}
+
+# $1 is the MANIFEST image as written. Its name without the tag or branch suffix: every branch and
+# tag of one image shares a cache (entries are keyed by content, so sharing never mixes builds up).
+cache_name() {
+    image_name "$1" | tr '/:' '__'
+}
+
+# buildx build and push with the GitHub Actions cache. $1 the MANIFEST image as written, $2 the tag
+# to push, $3 the Dockerfile, $4 the context. Returns 0 when built and pushed, 1 when the
+# Dockerfile itself failed (a step, a missing file), 2 when the failure was anything else and the
+# image should be built with podman instead.
+gha_build() {
+    local scope log rc cached
+    scope=$(cache_name "$1")
+    log="$CACHE_TMP/build.log"
+    rc="$CACHE_TMP/build.rc"
+    echo "Layer cache: GitHub Actions cache, scope $scope"
+    # --provenance/--sbom off and Docker media types: push a plain Docker image manifest, as the
+    # podman build did, not an OCI index with attestations.
+    { DOCKER_CONFIG="$CACHE_TMP/docker" docker buildx build --builder "$MONK_BUILDX_BUILDER" --progress=plain \
+        --provenance=false --sbom=false \
+        --cache-from "type=gha,scope=$scope" \
+        --cache-to "type=gha,mode=max,scope=$scope,ignore-error=true" \
+        --output "type=image,name=$REGISTRY_ADDRESS/$2,push=true,oci-mediatypes=false" \
+        -f "$3" "$4"; echo $? > "$rc"; } 2>&1 | tee "$log"
+    if [ "$(cat "$rc")" = 0 ]; then
+        cached=$(grep -cE '^#[0-9]+ CACHED' "$log" || true)
+        echo "Layer cache: reused $cached step(s) for $2"
+        return 0
+    fi
+    if grep -qE 'did not complete successfully|failed to compute cache key|dockerfile parse error|failed to parse dockerfile|failed to read dockerfile' "$log"; then
+        return 1
+    fi
+    echo "::warning::buildx couldn't build or push $2 (not a Dockerfile error); building it with podman instead, and the GitHub cache stays off for the rest of this run"
+    CACHE_MODE=off
+    return 2
+}
+
 # Function to build a single image
 build_image() {
     local IMAGE_TAG="$1"
@@ -81,6 +198,17 @@ build_image() {
     echo "  Tag: $tag"
     echo "  Dockerfile: $DOCKERFILE_PATH"
     echo "  Context: $BUILD_CONTEXT"
+
+    # With the GitHub Actions cache, buildx builds and pushes in one go.
+    if [ "$CACHE_MODE" = gha ] && [ -n "$REGISTRY_ADDRESS" ]; then
+        gha_build "$IMAGE_TAG" "$tag" "$DOCKERFILE_PATH" "$BUILD_CONTEXT"
+        case $? in
+            0) echo "Successfully pushed $tag to $REGISTRY_ADDRESS"
+               echo "Successfully built image: $tag"
+               return 0 ;;
+            1) return 1 ;;
+        esac
+    fi
 
     # Build using podman first (better insecure registry support), fallback to docker
     if command -v podman >/dev/null 2>&1; then
@@ -139,6 +267,8 @@ build_image() {
 }
 
 # Build all images
+cache_setup
+trap cache_teardown EXIT
 for image in $images; do
     if ! build_image "$image"; then
         echo "Failed to build image: $image"
