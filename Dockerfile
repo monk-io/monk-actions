@@ -2,8 +2,9 @@ ARG MONK_CI_VERSION=latest
 FROM registry.monk.io/monk-ci:${MONK_CI_VERSION}
 
 # Capsule scripts need curl, jq (likely already in monk-ci) and htpasswd for
-# generating the per-cluster registry password hash.
-RUN apk add --no-cache curl jq apache2-utils
+# generating the per-cluster registry password hash; openssl seals and opens the
+# secrets fetch-metadata hands to later jobs (scripts/handoff.sh).
+RUN apk add --no-cache curl jq apache2-utils openssl
 
 COPY scripts/      /opt/monk-actions/scripts/
 COPY entrypoints/  /opt/monk-actions/entrypoints/

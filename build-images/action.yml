@@ -1,5 +1,5 @@
 name: "Monk Capsule — Build Images"
-description: "Build and push all images declared in MANIFEST to a Monk registry. Runs as a composite action on the host runner (not in a container) so podman/docker can layer-build natively. Capsule flows pass the double-base64'd password from fetch-metadata; static CI/CD flows pass a plain repo secret."
+description: "Build and push all images declared in MANIFEST to a Monk registry. Runs as a composite action on the host runner (not in a container) so podman/docker can layer-build natively. Capsule flows pass the sealed password from fetch-metadata plus monk-token to open it; static CI/CD flows pass a plain repo secret."
 inputs:
   registry-address:
     description: "Registry hostname:port."
@@ -8,7 +8,10 @@ inputs:
     description: "Registry username."
     required: true
   registry-password-b64:
-    description: "Registry password, double-base64'd (from fetch-metadata). Takes precedence over registry-password."
+    description: "Registry password, sealed (pass fetch-metadata.outputs.registry_password). Needs monk-token. Takes precedence over registry-password. (The name is historical: an older fetch-metadata emitted it double-base64'd, which is still accepted.)"
+    required: false
+  monk-token:
+    description: "The capsule token given to fetch-metadata (typically the MONK_CAPSULE_TOKEN secret). Opens registry-password-b64; pass it as a secret, so GitHub masks it in the log."
     required: false
   registry-password:
     description: "Registry password, plain (typically the REGISTRY_PASSWORD repo secret). Ignored when registry-password-b64 is set."
@@ -73,6 +76,8 @@ runs:
         REGISTRY_ADDRESS: ${{ inputs.registry-address }}
         REGISTRY_USERNAME: ${{ inputs.registry-username }}
         REGISTRY_PASSWORD_B64: ${{ inputs.registry-password-b64 }}
+        MONK_HANDOFF_KEY: ${{ inputs.monk-token }}
+        HANDOFF_SCRIPT: ${{ github.action_path }}/../scripts/handoff.sh
         REGISTRY_PASSWORD_PLAIN: ${{ inputs.registry-password }}
         REGISTRY_TLS_VERIFY: ${{ inputs.registry-tls-verify }}
         IMAGE_SUFFIX: ${{ inputs.image-suffix }}
@@ -83,12 +88,14 @@ runs:
         BUILD_IMAGES_SCRIPT: ${{ github.action_path }}/../scripts/build-images.sh
       run: |
         set -e
+        . "$HANDOFF_SCRIPT"
         if [ -n "$REGISTRY_PASSWORD_B64" ]; then
-          REGISTRY_PASSWORD=$(echo "$REGISTRY_PASSWORD_B64" | base64 -di | base64 -di)
+          REGISTRY_PASSWORD=$(handoff_open "$REGISTRY_PASSWORD_B64" MONK_HANDOFF_KEY registry-password-b64)
           echo "::add-mask::$REGISTRY_PASSWORD"
         else
           REGISTRY_PASSWORD="$REGISTRY_PASSWORD_PLAIN"
         fi
+        unset MONK_HANDOFF_KEY
         export REGISTRY_PASSWORD
         if [ -z "$REGISTRY_ADDRESS" ] || [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_PASSWORD" ]; then
           echo "::error::Registry credentials are required"
