@@ -123,6 +123,29 @@ with `provision`: that run re-seeds the shared value first, and `deploy` then sk
 branch one. `deploy` never removes a value by itself, so a secret with no shared value keeps the
 branch's last value on the cluster until it is provisioned again.
 
+Layer cache. A GitHub runner starts with no images, so without a cache every run rebuilds every
+image from scratch. By default (`cache: true`) `build-images` builds with docker buildx and keeps
+the layers in the GitHub Actions cache (`type=gha`, one scope per image, `mode=max` so build stages
+are kept too), and pushes each image to the registry as before. A later run reuses every step whose
+inputs didn't change: an image whose sources didn't change rebuilds in seconds, and one whose
+sources did reuses the steps before its first changed input (base image setup, dependency builds).
+
+- The cache belongs to the repository, not the capsule, so it survives a capsule's deletion. A run
+  reads caches from its own branch and the default branch, so a new branch starts from what the
+  default branch built.
+- GitHub keeps up to 10 GB of cache per repository and evicts entries not used for 7 days (oldest
+  first once over the limit). `mode=max` stores intermediate stages, which can be large (a Rust
+  `target` directory); see the repository's Actions > Caches page.
+- The action exposes the job's cache token to its own build step only (through a temporary file, not
+  `$GITHUB_ENV`), so later steps of your job don't get it.
+- `cache: false` turns caching off. Where buildx or the GitHub cache isn't available (another CI
+  system, a runner without docker), images are built as before, with podman and no cache.
+
+The cache never fails a build. No docker or buildx, no GitHub cache service, a cache read or write
+error, or a buildx build or push failure that isn't the Dockerfile's own each mean an ordinary podman
+build for that image (with a line in the log saying why); a failing Dockerfile step fails once, as
+before.
+
 Static CI/CD deploy (no capsule environments):
 
 ```yaml
