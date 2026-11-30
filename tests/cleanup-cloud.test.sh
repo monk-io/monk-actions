@@ -16,29 +16,35 @@ export STUB_LOG="$T/log" ENV_JSON="$T/env.json"
 # curl: records "METHOD URL", answers by URL, honours -o and -w '%{http_code}'.
 cat > "$T/bin/curl" <<'S'
 #!/bin/sh
-out=""; fmt=""; method="GET"; url=""
+out=""; fmt=""; method="GET"; url=""; data=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) out="$2"; shift ;;
         -w) fmt="$2"; shift ;;
         -X) method="$2"; shift ;;
-        -H|-d) shift ;;
+        -d) data="$2"; shift ;;
+        -H) shift ;;
         -*) ;;
         *) url="$1" ;;
     esac
     shift
 done
 echo "$method $url" >> "$STUB_LOG"
+[ -z "$data" ] || echo "$method $url $(printf %s "$data" | tr -d ' \n')" >> "$STUB_LOG.bodies"
 code=200; body='{}'
 case "$method $url" in
     "POST "*/api-keys) body='{"jwt":"jit-token"}' ;;
-    "GET "*/environments/*) body=$(cat "$ENV_JSON") ;;
-    "DELETE "*/clusters/*) code="${DELETE_CLUSTER_CODE:-204}"; body='' ;;
+    "GET "*/environments/*) code="${ENV_GET_CODE:-200}"; body=$(cat "$ENV_JSON") ;;
+    "DELETE "*/environments/*/cluster) code="${UNLINK_CODE:-204}"; body='{"error":"unlink refused"}' ;;
+    "DELETE "*/clusters/*) code="${DELETE_CLUSTER_CODE:-204}"; body='{"error":"cluster refused"}' ;;
+    "DELETE "*/environments/*) code="${DELETE_ENV_CODE:-204}"; body='{"error":"environment refused"}' ;;
     "DELETE "*) code=204; body='' ;;
 esac
 [ -z "$out" ] || printf '%s' "$body" > "$out"
 [ -n "$out" ] || printf '%s' "$body"
 case "$fmt" in *http_code*) printf '%s' "$code" ;; esac
+# Like curl without -f: a response with a status is exit 0 whatever the status; only -f (and no -w) fails on it.
+[ -n "$fmt" ] && exit 0
 case "$code" in 2??) exit 0 ;; *) exit 22 ;; esac
 S
 
@@ -149,6 +155,39 @@ rc=$(run other-cluster access cloud)
 check "recorded cloud, another cluster: cleanup finishes" 0 "$rc"
 check "recorded cloud, another cluster: not nuked" 0 "$(called 'cluster nuke')"
 check "recorded cloud, another cluster: record kept" 0 "$(called 'DELETE https://api/orgs/o/clusters/')"
+
+# A backend delete the platform refuses doesn't fail the run (the cluster is gone and the next destroy
+# removes the rest), but it must not report success: it says what is left and marks the capsule failed.
+printf '{"cluster":{"name":"proj-feat","clusterId":"cid","monkcode":"mc"},"settings":{"capsule":{"mode":"cloud","ownClusterId":"cid"}}}' > "$ENV_JSON"
+runenv() { # extra env as VAR=value; prints the exit code, leaves the log and output behind
+    : > "$STUB_LOG"; : > "$STUB_LOG.bodies"; env "$@" MONK_FAILURE=refused sh "$SCRIPT" > "$T/out" 2>&1; echo $?
+}
+status_set() { grep -c "PATCH .*environments/feat .*\"status\":\"$1\"" "$STUB_LOG.bodies"; }
+check "all deletes succeed: ok" 0 "$(runenv UNLINK_CODE=204)"
+check "all deletes succeed: says completed" 1 "$(grep -c 'Cleanup completed successfully' "$T/out")"
+check "all deletes succeed: capsule marked destroyed, not failed" "1 0" "$(status_set destroyed) $(status_set failed)"
+check "environment delete refused: run passes" 0 "$(runenv DELETE_ENV_CODE=409)"
+check "environment delete refused: not reported as success" 0 "$(grep -c 'Cleanup completed successfully' "$T/out")"
+check "environment delete refused: says it finished with errors" 1 "$(grep -c 'Cleanup finished with errors' "$T/out")"
+check "environment delete refused: names it with the status" 1 "$(grep -q 'delete environment (HTTP 409)' "$T/out" && echo 1 || echo 0)"
+check "environment delete refused: annotated as an error on the run" 1 "$(grep -c '^::error title=Capsule records not removed::' "$T/out")"
+check "environment delete refused: capsule left marked failed" 1 "$(status_set failed)"
+check "unlink refused: run passes, every refusal listed" "0 1" "$(runenv UNLINK_CODE=403 DELETE_CLUSTER_CODE=400 DELETE_ENV_CODE=400) $(grep -q 'unlink cluster from environment (HTTP 403), delete cluster record (HTTP 400), delete environment (HTTP 400)' "$T/out" && echo 1 || echo 0)"
+check "already gone (404) is not a failure" "0 0" "$(runenv UNLINK_CODE=404 DELETE_CLUSTER_CODE=404 DELETE_ENV_CODE=404) $(grep -c 'records not removed' "$T/out")"
+check "server error on cluster record: reported, run passes" "0 1" "$(runenv DELETE_CLUSTER_CODE=500) $(grep -c 'Cleanup finished with errors' "$T/out")"
+
+# A deprovision keeps the environment, but its unlink still has to work.
+check "deprovision, unlink refused: reported, run passes" "0 1" "$(runenv CAPSULE_DELETE_RECORDS=false UNLINK_CODE=403) $(grep -c 'Cleanup finished with errors' "$T/out")"
+check "deprovision, all fine: completed" "0 1" "$(runenv CAPSULE_DELETE_RECORDS=false) $(grep -c 'Cleanup completed successfully' "$T/out")"
+
+# The destroy is safe to run again after a partial one. The environment is still linked to the cluster
+# that is gone, so the retry goes through the nuke again (the cluster no longer answers) and removes
+# what the first run could not. A destroy after that finds nothing and finishes.
+check "retry after a partial destroy: first run leaves records" "0 1" "$(runenv UNLINK_CODE=403 DELETE_CLUSTER_CODE=400 DELETE_ENV_CODE=400) $(grep -c 'Cleanup finished with errors' "$T/out")"
+check "retry after a partial destroy: second run completes" "0 1" "$(runenv) $(grep -c 'Cleanup completed successfully' "$T/out")"
+check "retry after a partial destroy: retry removed all three records" 1 "$(grep -q 'DELETE https://api/orgs/o/projects/p/environments/feat/cluster' "$STUB_LOG" && grep -q 'DELETE https://api/orgs/o/clusters/cid' "$STUB_LOG" && grep -q 'DELETE https://api/orgs/o/projects/p/environments/feat$' "$STUB_LOG" && echo 1 || echo 0)"
+check "retry after a partial destroy: capsule ends destroyed, not failed" "1 0" "$(status_set destroyed) $(status_set failed)"
+check "retry after the environment is gone: finishes at once" "0 1 0" "$(runenv ENV_GET_CODE=404) $(grep -c 'already cleaned up' "$T/out") $(called 'DELETE')"
 
 rm -rf "$T"
 [ "$FAILS" -eq 0 ] && echo "all passed" || { echo "$FAILS failed"; exit 1; }
